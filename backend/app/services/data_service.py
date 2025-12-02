@@ -101,6 +101,9 @@ class DataService:
                     f"- Türkiye: THYAO.IS, AKBNK.IS, GARAN.IS"
                 )
             
+            # Veri sayısını logla (debug için)
+            print(f"📊 Çekilen veri sayısı ({symbol}, {period}): {len(df)} satır")
+            
             # Tarih index'ini sıfırla ve sütun adlarını küçük harfe çevir (eğer yapılmadıysa)
             if 'date' not in df.columns or df.index.name == 'date':
                 df.reset_index(inplace=True)

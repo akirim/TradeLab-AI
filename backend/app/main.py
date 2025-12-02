@@ -99,7 +99,8 @@ async def train_model(request: TrainRequest) -> TrainResponse:
             test_size=request.test_size
         )
         
-        # 4. Feature importance (base model kullan - calibrated model olsa bile)
+        # 4. Feature importance (model'den direkt XGBoost'a erişim)
+        # base_model zaten XGBoost model'ini içermeli, ama wrapper varsa çıkar
         feature_importance = model_service.get_feature_importance(
             model=base_model,
             feature_names=selected_features

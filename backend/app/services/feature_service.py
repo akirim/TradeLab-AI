@@ -55,6 +55,10 @@ class FeatureService:
         try:
             df = df.copy()
             
+            # Başlangıç veri sayısını logla
+            initial_count = len(df)
+            print(f"🔧 Feature engineering başlangıç: {initial_count} satır")
+            
             # RSI (Relative Strength Index)
             df['rsi'] = FeatureService._calculate_rsi(df['close'], period=14)
             
@@ -66,18 +70,20 @@ class FeatureService:
             
             # SMA (Simple Moving Average) - Dinamik window'lar
             # Veri miktarına göre uygun window'lar seç
+            # Window boyutu veri uzunluğunun maksimum %20'si kadar olmalı (daha az NaN)
             data_length = len(df)
-            if data_length >= 200:
+            
+            # Her zaman küçük window'lar ekle (NaN yaratmaz)
+            df['sma_10'] = df['close'].rolling(window=min(10, data_length // 2)).mean()
+            df['sma_20'] = df['close'].rolling(window=min(20, data_length // 2)).mean()
+            
+            # Büyük window'ları sadece yeterli veri varsa ekle
+            if data_length >= 250:
                 df['sma_50'] = df['close'].rolling(window=50).mean()
                 df['sma_200'] = df['close'].rolling(window=200).mean()
             elif data_length >= 100:
-                df['sma_20'] = df['close'].rolling(window=20).mean()
-                df['sma_50'] = df['close'].rolling(window=50).mean()
-                # sma_200 için yeterli veri yok, oluşturma
-            else:
-                df['sma_10'] = df['close'].rolling(window=10).mean()
-                df['sma_20'] = df['close'].rolling(window=20).mean()
-                # sma_50 ve sma_200 için yeterli veri yok, oluşturma
+                df['sma_50'] = df['close'].rolling(window=min(50, data_length // 3)).mean()
+                # sma_200 için yeterli veri yok, ekleme
             
             # EMA (Exponential Moving Average) - Daha hassas
             df['ema_12'] = df['close'].ewm(span=12, adjust=False).mean()
@@ -148,12 +154,30 @@ class FeatureService:
             df['price_vs_rolling_max'] = df['close'] / df['close_rolling_max_20']
             df['price_vs_rolling_min'] = df['close'] / df['close_rolling_min_20']
             
-            # NaN değerleri temizle (indikatörlerin hesaplanması için gerekli minimum veri)
-            # İlk birkaç satır NaN olabilir (rolling window'lar nedeniyle)
-            df = df.dropna()
-            
             # Sonsuz değerleri temizle (bölme işlemlerinden kaynaklanabilir)
-            df = df.replace([np.inf, -np.inf], np.nan).dropna()
+            df = df.replace([np.inf, -np.inf], np.nan)
+            
+            # NaN değerleri akıllıca temizle
+            # Tüm satırı silmek yerine, sadece kritik sütunları kontrol et
+            # Close fiyatı mutlaka olmalı, diğerleri NaN olabilir
+            critical_columns = ['close', 'date']
+            df = df.dropna(subset=critical_columns)
+            
+            # Feature sütunlarındaki NaN'ları forward fill ile doldur (son değeri kullan)
+            # Bu şekilde rolling window'ların başında oluşan NaN'lar doldurulur
+            feature_columns = [col for col in df.columns if col not in critical_columns]
+            df[feature_columns] = df[feature_columns].ffill()
+            
+            # Hala NaN varsa backward fill ile doldur (ilk değerleri doldurmak için)
+            df[feature_columns] = df[feature_columns].bfill()
+            
+            # Eğer hala NaN'lar varsa (tüm sütun NaN ise), o satırı sil
+            df = df.dropna(how='all')
+            
+            # Sonuç veri sayısını logla
+            final_count = len(df)
+            lost_count = initial_count - final_count
+            print(f"✅ Feature engineering sonuç: {final_count} satır (Kayıp: {lost_count} satır, %{lost_count/initial_count*100:.1f})")
             
             return df
             
@@ -182,11 +206,16 @@ class FeatureService:
         try:
             df = df.copy()
             
+            # Başlangıç veri sayısını logla
+            initial_count = len(df)
+            print(f"🎯 Target oluşturma başlangıç: {initial_count} satır")
+            
             # Target oluştur: Yarınki fiyat bugünkü fiyattan yüksek mi?
             df['target'] = (df['close'].shift(-1) > df['close']).astype(int)
             
-            # NaN değerleri temizle (son satır target için NaN olacak)
-            df = df.dropna()
+            # Sadece target sütunundaki NaN'ları temizle (son satır için)
+            # Diğer feature'lardaki NaN'lar zaten create_features'da temizlendi
+            df = df.dropna(subset=['target'])
             
             if df.empty:
                 raise DataProcessingError(
@@ -225,6 +254,12 @@ class FeatureService:
             
             X = df[available_features]
             y = df['target']
+            
+            # Sonuç veri sayısını logla
+            final_count = len(X)
+            lost_count = initial_count - final_count
+            print(f"✅ Target oluşturma sonuç: {final_count} satır (Kayıp: {lost_count} satır, %{lost_count/initial_count*100:.1f})")
+            print(f"📈 Kullanılabilir feature sayısı: {len(available_features)}")
             
             return X, y
             

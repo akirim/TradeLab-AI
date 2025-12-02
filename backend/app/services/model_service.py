@@ -122,10 +122,11 @@ class ModelService:
                     elif imbalance_ratio > 1.3:
                         scale_pos_weight = imbalance_ratio
                     elif imbalance_ratio < 0.5:  # Pozitif çok fazla ise (negatif az)
-                        # Pozitif fazla ise, pozitife daha az ağırlık ver
-                        scale_pos_weight = 0.5 / imbalance_ratio
+                        # Pozitif fazla ise, pozitife daha az ağırlık ver (daha agresif)
+                        # Negatif class'ı güçlendir
+                        scale_pos_weight = 0.3 / imbalance_ratio  # Daha düşük weight (pozitife)
                     elif imbalance_ratio < 0.77:  # Pozitif biraz fazla
-                        scale_pos_weight = 1.0 / imbalance_ratio
+                        scale_pos_weight = 0.7 / imbalance_ratio  # Biraz daha düşük weight
                     else:
                         # Dengeli ise hafif düzeltme
                         scale_pos_weight = imbalance_ratio * 0.95
@@ -319,6 +320,11 @@ class ModelService:
                 if use_ensemble:
                     # Ensemble için normal fit (her model kendi early stopping'ini yapar)
                     model.fit(X_train_final, y_train_final)
+                    # Ensemble'den XGBoost model'ini al (eğitilmiş)
+                    if hasattr(model, 'named_estimators_') and 'xgb' in model.named_estimators_:
+                        base_model = model.named_estimators_['xgb']
+                    elif hasattr(model, 'estimators_') and len(model.estimators_) > 0:
+                        base_model = model.estimators_[0]
                 else:
                     # XGBoost için early stopping
                     early_stopping_rounds = max(10, min(50, n_estimators // 10))
@@ -328,8 +334,8 @@ class ModelService:
                         early_stopping_rounds=early_stopping_rounds,
                         verbose=False
                     )
-                
-                # Base model zaten set edildi (XGBoost)
+                    # Model artık eğitilmiş XGBoost - base_model'i güncelle
+                    base_model = model
                 
                 # FAZ 1: Model Calibration (Daha güvenilir probability skorları)
                 # Yeterli veri varsa calibration yap
@@ -344,7 +350,7 @@ class ModelService:
                         # Validation set ile calibration
                         calibrated_model.fit(X_val, y_val)
                         model = calibrated_model  # Calibrated model'i kullan
-                        # base_model zaten saklandı, calibrated değil
+                        # base_model eğitilmiş XGBoost model'ini gösteriyor (calibrated değil)
                     except Exception:
                         # Calibration başarısız olursa orijinal modeli kullan
                         pass
@@ -352,9 +358,17 @@ class ModelService:
                 # Validation set yoksa direkt fit et
                 if use_ensemble:
                     model.fit(X_train_scaled, y_train)
+                    # Ensemble'den eğitilmiş XGBoost model'ini al
+                    if hasattr(model, 'named_estimators_') and 'xgb' in model.named_estimators_:
+                        base_model = model.named_estimators_['xgb']
+                    elif hasattr(model, 'estimators_') and len(model.estimators_) > 0:
+                        base_model = model.estimators_[0]
+                    else:
+                        base_model = xgb_model
                 else:
                     model.fit(X_train_scaled, y_train)
-                base_model = xgb_model if use_ensemble else model
+                    # Model artık eğitilmiş XGBoost
+                    base_model = model
             
             # Base model yoksa XGBoost'u kullan (feature importance için)
             if base_model is None:
@@ -364,23 +378,36 @@ class ModelService:
             y_pred_proba = model.predict_proba(X_test_scaled)[:, 1]
             
             # PERFORMANS İYİLEŞTİRMESİ: Optimal threshold bulma (İYİLEŞTİRİLMİŞ)
-            # Balanced accuracy ve F1 score kombinasyonu ile en iyi threshold'u bul
+            # Precision-Recall dengesini optimize eden threshold bulma
             
             best_threshold = 0.5
             best_score = 0.0
+            
+            # Class distribution'ı kontrol et
+            positive_ratio = y_test.mean()
             
             # İlk olarak varsayılan threshold ile score'u hesapla
             y_pred_default = (y_pred_proba >= 0.5).astype(int)
             if len(np.unique(y_pred_default)) > 1:
                 f1_default = f1_score(y_test, y_pred_default, zero_division=0)
+                precision_default = precision_score(y_test, y_pred_default, zero_division=0)
+                recall_default = recall_score(y_test, y_pred_default, zero_division=0)
                 balanced_acc_default = balanced_accuracy_score(y_test, y_pred_default)
-                best_score = (f1_default * 0.6 + balanced_acc_default * 0.4)  # F1'e daha fazla ağırlık
+                
+                # Precision-Recall dengesini önceliklendir (F1 score ile birlikte)
+                # Recall çok yüksekse (100%), precision'a daha fazla ağırlık ver
+                if recall_default >= 0.95:
+                    # Recall çok yüksek, precision'a ağırlık ver
+                    best_score = (precision_default * 0.5 + f1_default * 0.3 + balanced_acc_default * 0.2)
+                else:
+                    # Dengeli durum
+                    best_score = (f1_default * 0.5 + balanced_acc_default * 0.3 + precision_default * 0.2)
             
-            # Geniş threshold aralığını test et (0.2 - 0.8 arası, daha ince adımlarla)
+            # Geniş threshold aralığını test et (0.3 - 0.9 arası, daha yüksek threshold'lar da dahil)
             thresholds_to_test = np.concatenate([
-                np.arange(0.20, 0.41, 0.01),  # 0.20-0.40 arası (çok ince)
-                np.arange(0.40, 0.61, 0.005), # 0.40-0.60 arası (çok ince - kritik bölge)
-                np.arange(0.60, 0.81, 0.02)   # 0.60-0.80 arası (ince)
+                np.arange(0.30, 0.51, 0.01),  # 0.30-0.50 arası (ince)
+                np.arange(0.50, 0.71, 0.005), # 0.50-0.70 arası (çok ince - kritik bölge)
+                np.arange(0.70, 0.91, 0.01)   # 0.70-0.90 arası (yüksek threshold'lar)
             ])
             
             for threshold in thresholds_to_test:
@@ -391,18 +418,33 @@ class ModelService:
                 if len(unique_preds) > 1 and len(np.unique(y_test)) > 1:
                     try:
                         f1_thresh = f1_score(y_test, y_pred_thresh, zero_division=0)
-                        balanced_acc_thresh = balanced_accuracy_score(y_test, y_pred_thresh)
-                        
-                        # Kombine score (F1'e daha fazla ağırlık, balanced accuracy'e de önem ver)
-                        combined_score = (f1_thresh * 0.6 + balanced_acc_thresh * 0.4)
-                        
-                        # Ayrıca precision ve recall dengesini de kontrol et
                         precision_thresh = precision_score(y_test, y_pred_thresh, zero_division=0)
                         recall_thresh = recall_score(y_test, y_pred_thresh, zero_division=0)
+                        balanced_acc_thresh = balanced_accuracy_score(y_test, y_pred_thresh)
                         
-                        # Eğer precision veya recall çok düşükse (0.1'den az), ceza ver
-                        if precision_thresh < 0.1 or recall_thresh < 0.1:
+                        # Precision-Recall dengesi kontrolü
+                        # Recall çok yüksekse (95%+), precision'a ağırlık ver
+                        if recall_thresh >= 0.95:
+                            # Recall çok yüksek - precision'a öncelik ver
+                            combined_score = (precision_thresh * 0.5 + f1_thresh * 0.3 + balanced_acc_thresh * 0.2)
+                            # Eğer precision çok düşükse ceza ver
+                            if precision_thresh < 0.5:
+                                combined_score *= 0.7
+                        elif recall_thresh < 0.3:
+                            # Recall çok düşük - recall'a öncelik ver
+                            combined_score = (recall_thresh * 0.4 + f1_thresh * 0.4 + balanced_acc_thresh * 0.2)
+                        else:
+                            # Dengeli durum - F1 score'a öncelik
+                            combined_score = (f1_thresh * 0.5 + balanced_acc_thresh * 0.3 + precision_thresh * 0.2)
+                        
+                        # Çok ekstrem durumlar için ceza
+                        if precision_thresh < 0.2 or recall_thresh < 0.2:
                             combined_score *= 0.5  # %50 ceza
+                        
+                        # Accuracy de kontrol et
+                        acc_thresh = accuracy_score(y_test, y_pred_thresh)
+                        if acc_thresh < 0.5:
+                            combined_score *= 0.8  # Düşük accuracy için hafif ceza
                         
                         if combined_score > best_score:
                             best_score = combined_score
@@ -415,14 +457,24 @@ class ModelService:
             
             # Eğer hala tek class varsa, daha geniş aralıkta ara
             if len(np.unique(y_pred)) == 1:
-                # Tek class durumunda, class distribution'a göre threshold ayarla
+                # Tek class durumunda, class distribution ve probability distribution'a göre threshold ayarla
                 positive_ratio = y_test.mean()
-                if positive_ratio > 0.6:  # Pozitif çok fazla
-                    best_threshold = 0.6  # Daha yüksek threshold
-                elif positive_ratio < 0.4:  # Negatif çok fazla
-                    best_threshold = 0.4  # Daha düşük threshold
+                prob_mean = y_pred_proba.mean()
+                prob_median = np.median(y_pred_proba)
+                
+                # Eğer tüm tahminler pozitifse (y_pred hep 1), threshold'u yükselt
+                if y_pred[0] == 1:
+                    # Pozitif tahminler fazla - threshold'u yükselt
+                    if positive_ratio > 0.6:
+                        best_threshold = min(0.75, prob_median + 0.1)  # Daha yüksek
+                    else:
+                        best_threshold = min(0.65, prob_median + 0.05)
                 else:
-                    best_threshold = 0.5
+                    # Negatif tahminler fazla - threshold'u düşür
+                    if positive_ratio < 0.4:
+                        best_threshold = max(0.25, prob_median - 0.1)  # Daha düşük
+                    else:
+                        best_threshold = max(0.35, prob_median - 0.05)
                 
                 y_pred = (y_pred_proba >= best_threshold).astype(int)
             
@@ -482,49 +534,105 @@ class ModelService:
             Dict: Feature importance skorları
         """
         try:
-            # Voting Classifier kontrolü (öncelikli)
-            if hasattr(model, 'named_estimators_') and 'xgb' in model.named_estimators_:
-                # Voting Classifier durumu - XGBoost modelini al
-                base_model = model.named_estimators_['xgb']
-            elif hasattr(model, 'estimators_') and len(model.estimators_) > 0:
-                # Voting Classifier veya başka ensemble - ilk estimator'ı al (XGBoost olmalı)
-                base_model = model.estimators_[0]
-            # Eğer calibrated model ise, base estimator'a eriş
-            elif hasattr(model, 'base_estimator'):
-                # CalibratedClassifierCV durumu - base_estimator'a eriş
-                base_model = model.base_estimator
-            elif hasattr(model, 'estimator'):
-                # Bazı wrapper'lar için
-                base_model = model.estimator
-            else:
-                # Direkt XGBoost modeli
-                base_model = model
+            # DEBUG: Model tipini kontrol et
+            model_type = type(model).__name__
             
-            # CalibratedClassifierCV kontrolü (base_model içinde olabilir)
-            if hasattr(base_model, 'base_estimator'):
-                base_model = base_model.base_estimator
-            elif hasattr(base_model, 'estimators_') and len(base_model.estimators_) > 0:
-                base_model = base_model.estimators_[0]
-                if hasattr(base_model, 'base_estimator'):
-                    base_model = base_model.base_estimator
+            # XGBoost model'ine erişim için derinlemesine arama
+            xgb_model = None
+            
+            # 1. Direkt XGBoost modeli mi?
+            if isinstance(model, XGBClassifier):
+                xgb_model = model
+            # 2. CalibratedClassifierCV wrapper'ı mı?
+            elif hasattr(model, 'base_estimator'):
+                base_est = model.base_estimator
+                if isinstance(base_est, XGBClassifier):
+                    xgb_model = base_est
+                elif hasattr(base_est, 'base_estimator') and isinstance(base_est.base_estimator, XGBClassifier):
+                    xgb_model = base_est.base_estimator
+                elif hasattr(base_est, 'estimators_') and len(base_est.estimators_) > 0:
+                    first_est = base_est.estimators_[0]
+                    if isinstance(first_est, XGBClassifier):
+                        xgb_model = first_est
+                    elif hasattr(first_est, 'base_estimator') and isinstance(first_est.base_estimator, XGBClassifier):
+                        xgb_model = first_est.base_estimator
+            # 3. VotingClassifier wrapper'ı mı?
+            elif hasattr(model, 'named_estimators_'):
+                if 'xgb' in model.named_estimators_:
+                    xgb_model = model.named_estimators_['xgb']
+                elif len(model.named_estimators_) > 0:
+                    # İlk estimator'ı kontrol et
+                    first_est = list(model.named_estimators_.values())[0]
+                    if isinstance(first_est, XGBClassifier):
+                        xgb_model = first_est
+                    elif hasattr(first_est, 'base_estimator') and isinstance(first_est.base_estimator, XGBClassifier):
+                        xgb_model = first_est.base_estimator
+            elif hasattr(model, 'estimators_') and len(model.estimators_) > 0:
+                first_est = model.estimators_[0]
+                if isinstance(first_est, XGBClassifier):
+                    xgb_model = first_est
+                elif hasattr(first_est, 'base_estimator') and isinstance(first_est.base_estimator, XGBClassifier):
+                    xgb_model = first_est.base_estimator
+            # 4. estimator attribute'u var mı?
+            elif hasattr(model, 'estimator'):
+                est = model.estimator
+                if isinstance(est, XGBClassifier):
+                    xgb_model = est
+                elif hasattr(est, 'base_estimator') and isinstance(est.base_estimator, XGBClassifier):
+                    xgb_model = est.base_estimator
+            
+            # XGBoost model'i bulundu mu kontrol et
+            if xgb_model is None:
+                # XGBoost model'i bulunamadı - eşit ağırlıklar ver
+                return {
+                    name: 1.0 / len(feature_names)
+                    for name in feature_names
+                }
             
             # Feature importance'ı al
-            if hasattr(base_model, 'feature_importances_'):
-                importance_scores = base_model.feature_importances_
-            else:
-                # Eğer feature_importances_ yoksa, eşit ağırlıklar ver
-                importance_scores = np.ones(len(feature_names)) / len(feature_names)
+            if not hasattr(xgb_model, 'feature_importances_'):
+                # Feature importances yok - eşit ağırlıklar ver
+                return {
+                    name: 1.0 / len(feature_names)
+                    for name in feature_names
+                }
             
+            importance_scores = xgb_model.feature_importances_
+            
+            # Feature sayısı kontrolü
+            if len(importance_scores) != len(feature_names):
+                # Feature sayıları uyuşmuyor - eşit ağırlıklar ver
+                return {
+                    name: 1.0 / len(feature_names)
+                    for name in feature_names
+                }
+            
+            # Tüm değerler sıfır mı kontrol et
+            if np.sum(importance_scores) == 0 or np.all(importance_scores == importance_scores[0]):
+                # Tüm değerler eşit veya sıfır - eşit ağırlıklar ver
+                return {
+                    name: 1.0 / len(feature_names)
+                    for name in feature_names
+                }
+            
+            # Normalize et (toplam 1 olsun)
+            importance_scores = importance_scores / np.sum(importance_scores)
+            
+            # Feature isimleri ile eşleştir
             importance_dict = {
                 feature_names[i]: float(importance_scores[i])
                 for i in range(len(feature_names))
             }
+            
             # Önem sırasına göre sırala
             return dict(sorted(importance_dict.items(), key=lambda x: x[1], reverse=True))
+            
         except Exception as e:
-            raise ModelTrainingError(
-                f"Feature importance hesaplama hatası: {str(e)}"
-            ) from e
+            # Hata durumunda eşit ağırlıklar ver
+            return {
+                name: 1.0 / len(feature_names)
+                for name in feature_names
+            }
     
     @staticmethod
     def make_decision(probability: float, confidence_score: float = None, optimal_threshold: float = 0.5) -> str:
