@@ -23,6 +23,7 @@ export const Card = ({
     lg: 'p-8',
   };
 
+  console.log(paddingClasses[padding]);
   return (
     <div
       className={clsx(

@@ -2,6 +2,7 @@
 
 import pandas as pd
 import requests
+from datetime import datetime, timedelta
 from typing import Literal
 from ..utils.exceptions import DataFetchError
 
@@ -44,12 +45,32 @@ class DataService:
         try:
             df = None
             
+            # Period'u start ve end tarihlerine çevir (daha güvenilir)
+            end_date = datetime.now()
+            if period == "1y":
+                start_date = end_date - timedelta(days=365)
+            elif period == "2y":
+                start_date = end_date - timedelta(days=730)
+            elif period == "5y":
+                start_date = end_date - timedelta(days=1825)
+            else:  # max
+                start_date = None
+            
             # Yöntem 1: yahooquery ile dene (daha güvenilir)
             if YAHOOQUERY_AVAILABLE:
                 try:
+                    print(f"📡 yahooquery kullanılarak veri çekiliyor... ({symbol})")
                     ticker = YahooQueryTicker(symbol)
-                    hist = ticker.history(period=period)
+                    # start ve end tarihleri ile günlük veri çek (daha güvenilir)
+                    if start_date:
+                        hist = ticker.history(start=start_date.strftime('%Y-%m-%d'), 
+                                            end=end_date.strftime('%Y-%m-%d'), 
+                                            interval='1d')
+                    else:
+                        # max için period kullan
+                        hist = ticker.history(period='max', interval='1d')
                     if hist is not None and not hist.empty:
+                        print(f"✅ yahooquery başarılı!")
                         df = hist.copy()
                         # yahooquery'in döndürdüğü formatı kontrol et
                         if isinstance(df.index, pd.DatetimeIndex):
@@ -73,6 +94,7 @@ class DataService:
             if df is None or (hasattr(df, 'empty') and df.empty):
                 if YFINANCE_AVAILABLE:
                     try:
+                        print(f"📡 yahooquery başarısız, yfinance kullanılıyor... ({symbol})")
                         # yfinance için özel session ayarları
                         session = requests.Session()
                         session.headers.update({
@@ -82,9 +104,15 @@ class DataService:
                         })
                         
                         ticker = yf.Ticker(symbol, session=session)
-                        df = ticker.history(period=period, timeout=30, actions=False, auto_adjust=True)
+                        # start ve end tarihleri ile günlük veri çek (daha güvenilir)
+                        if start_date:
+                            df = ticker.history(start=start_date, end=end_date, interval='1d', timeout=30, actions=False, auto_adjust=True)
+                        else:
+                            # max için period kullan
+                            df = ticker.history(period='max', interval='1d', timeout=30, actions=False, auto_adjust=True)
                         
                         if df is not None and not df.empty:
+                            print(f"✅ yfinance başarılı!")
                             df.reset_index(inplace=True)
                             df.columns = df.columns.str.lower()
                     except Exception as e:

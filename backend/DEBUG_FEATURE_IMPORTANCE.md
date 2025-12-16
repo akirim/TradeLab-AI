@@ -16,3 +16,5 @@ Tüm özelliklerin importance değeri 0.0333 (≈1/30) çıkıyor, yani eşit a�
 3. Debug logları eklemek
 
 
+
+

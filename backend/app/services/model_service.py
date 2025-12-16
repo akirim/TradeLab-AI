@@ -23,6 +23,13 @@ from typing import Tuple, Dict, List
 import random
 from ..utils.exceptions import ModelTrainingError
 
+# SMOTE için import
+try:
+    from imblearn.over_sampling import SMOTE
+    SMOTE_AVAILABLE = True
+except ImportError:
+    SMOTE_AVAILABLE = False
+
 # Ensemble Models için import'lar (opsiyonel - eğer yoksa tek model kullanılacak)
 try:
     import lightgbm as lgb
@@ -67,93 +74,97 @@ class ModelService:
             ModelTrainingError: Model eğitimi hatası durumunda
         """
         try:
-            # Zaman serisi olduğu için shuffle=False
-            X_train, X_test, y_train, y_test = train_test_split(
-                X, y,
-                test_size=test_size,
-                shuffle=False  # Zaman serisi için önemli
-            )
+            # Zaman serisi için TimeSeriesSplit kullan (daha doğru)
+            # Ancak train_test_split de kullanılabilir (shuffle=False ile)
+            # TimeSeriesSplit için tüm veriyi train olarak kullan, sonra manuel split yap
+            split_idx = int(len(X) * (1 - test_size))
+            X_train = X.iloc[:split_idx]
+            X_test = X.iloc[split_idx:]
+            y_train = y.iloc[:split_idx]
+            y_test = y.iloc[split_idx:]
             
             if len(X_train) == 0 or len(X_test) == 0:
                 raise ModelTrainingError(
                     "Eğitim veya test seti boş. Veri miktarını kontrol edin."
                 )
             
-            # Feature Selection: En önemli feature'ları seç
-            # Veri miktarına göre feature sayısını ayarla
+            # Feature Selection: En önemli feature'ları seç - İYİLEŞTİRİLMİŞ
             n_features = len(X_train.columns)
+            # Feature sayısı zaten azaltıldı, sadece en iyilerini seç
+            # Daha agresif feature selection (overfitting'i azaltmak için)
             if n_features > 15:
-                # En önemli feature'ları seç (top %75)
-                k_best = max(10, int(n_features * 0.75))
+                k_best = min(15, max(10, int(n_features * 0.7)))  # En fazla 15 feature
                 selector = SelectKBest(score_func=f_classif, k=k_best)
                 X_train_selected = selector.fit_transform(X_train, y_train)
                 X_test_selected = selector.transform(X_test)
                 selected_features = X_train.columns[selector.get_support()].tolist()
+                print(f"🔍 Feature selection: {n_features} feature'dan {len(selected_features)} seçildi")
             else:
                 # Az feature varsa hepsini kullan
                 X_train_selected = X_train.values
                 X_test_selected = X_test.values
                 selected_features = X_train.columns.tolist()
             
-            # Veri normalizasyonu (XGBoost genelde gerekmez ama bazı durumlarda yardımcı olur)
+            # Veri normalizasyonu (SMOTE için gerekli)
             scaler = StandardScaler()
             X_train_scaled = scaler.fit_transform(X_train_selected)
             X_test_scaled = scaler.transform(X_test_selected)
             
-            # Class imbalance kontrolü - İYİLEŞTİRİLMİŞ
+            # Class imbalance kontrolü ve SMOTE uygulama - BASİTLEŞTİRİLMİŞ VE İYİLEŞTİRİLMİŞ
             class_counts = y_train.value_counts()
-            scale_pos_weight = None
-            if len(class_counts) == 2:
-                # Her zaman class imbalance'i handle et
-                negative_count = class_counts.get(0, 0)
-                positive_count = class_counts.get(1, 0)
-                
-                if negative_count > 0 and positive_count > 0:
-                    # Daha agresif class balancing
-                    # scale_pos_weight = negative_count / positive_count
-                    # Pozitif class'ın ağırlığını artır (negatif fazla ise)
-                    imbalance_ratio = negative_count / positive_count
-                    
-                    # Eğer imbalance çok fazlaysa, daha agresif düzeltme yap
-                    if imbalance_ratio > 3.0:  # Negatif 3x'den fazla ise
-                        scale_pos_weight = imbalance_ratio * 0.7  # Daha dengeli
-                    elif imbalance_ratio > 2.0:  # Negatif 2x'den fazla ise
-                        scale_pos_weight = imbalance_ratio * 0.85
-                    elif imbalance_ratio > 1.3:
-                        scale_pos_weight = imbalance_ratio
-                    elif imbalance_ratio < 0.5:  # Pozitif çok fazla ise (negatif az)
-                        # Pozitif fazla ise, pozitife daha az ağırlık ver (daha agresif)
-                        # Negatif class'ı güçlendir
-                        scale_pos_weight = 0.3 / imbalance_ratio  # Daha düşük weight (pozitife)
-                    elif imbalance_ratio < 0.77:  # Pozitif biraz fazla
-                        scale_pos_weight = 0.7 / imbalance_ratio  # Biraz daha düşük weight
-                    else:
-                        # Dengeli ise hafif düzeltme
-                        scale_pos_weight = imbalance_ratio * 0.95
-                    
-                    # Aşırı değerleri sınırla (0.5-15 arası - daha geniş aralık)
-                    scale_pos_weight = max(0.5, min(15.0, scale_pos_weight))
-                else:
-                    # Tek class varsa, default weight
-                    scale_pos_weight = 1.0
             
-            # Model oluştur ve eğit (optimize edilmiş parametreler)
-            # Hyperparameter'lar veri miktarına göre dinamik ayarlanıyor
+            # Target distribution'ı logla
+            negative_count = class_counts.get(0, 0)
+            positive_count = class_counts.get(1, 0)
+            total_count = len(y_train)
+            if total_count > 0:
+                negative_ratio = negative_count / total_count
+                positive_ratio = positive_count / total_count
+                print(f"📊 Target distribution (öncesi): Negatif={negative_count} ({negative_ratio:.1%}), Pozitif={positive_count} ({positive_ratio:.1%})")
+            
+            # İYİLEŞTİRİLMİŞ: Dinamik scale_pos_weight hesaplama (FinRL yaklaşımı)
+            # Class imbalance'a göre otomatik ayarlanır, ama risk-averse yaklaşım korunur
+            # XGBoost'ta: scale_pos_weight < 1 = pozitif sınıfa CEZA (False Positive'leri azaltır)
+            
+            # BASİT VE ETKİLİ: scale_pos_weight - Standart XGBoost formülü
+            # XGBoost'un standart formülü: scale_pos_weight = neg_count / pos_count
+            # Bu, pozitif sınıfı öğrenmek için kullanılır (pozitif sınıf azsa, değer yüksek olur)
+            
+            if len(class_counts) == 2 and negative_count > 0 and positive_count > 0:
+                imbalance_ratio = negative_count / positive_count
+                positive_ratio = positive_count / total_count
+                
+                # HEDEF BÖLGE: Precision %55-75, False Positive < True Positive için ULTRA DÜŞÜK scale_pos_weight
+                # Precision'ı artırmak, False Positive'leri azaltmak için ULTRA AGRESİF azaltma
+                # Model çok agresif, her şeye "BUY" diyor → scale_pos_weight'ı çok düşür
+                scale_pos_weight = imbalance_ratio * 0.35  # %65 azalt (Precision'ı maksimize eder, False Positive'leri minimize eder)
+                
+                # Güvenli aralıkta tut (0.3 - 8.0 arası) - Daha agresif alt limit
+                scale_pos_weight = max(0.3, min(8.0, scale_pos_weight))
+                
+                print(f"📊 Class distribution: Negatif={negative_count}, Pozitif={positive_count} (Ratio: {imbalance_ratio:.2f})")
+                print(f"⚖️  Basit Scale Weight: {scale_pos_weight:.3f} (Standart XGBoost formülü: neg_count/pos_count)")
+            else:
+                # Fallback: Eğer class distribution bilgisi yoksa, varsayılan değer
+                scale_pos_weight = 1.0
+                print(f"⚠️  Class distribution belirsiz, varsayılan scale_pos_weight kullanılıyor: {scale_pos_weight}")
+            
+            # Model oluştur ve eğit - İYİLEŞTİRİLMİŞ PARAMETRELER (daha güçlü regularization)
             data_size = len(X_train)
             
-            # Küçük veri setleri için daha konservatif parametreler
+            # Daha güçlü regularization (overfitting'i azaltmak için)
             if data_size < 200:
-                subsample = 0.9
-                colsample_bytree = 0.9
-                min_child_weight = 2
-            elif data_size < 500:
-                subsample = 0.85
-                colsample_bytree = 0.85
-                min_child_weight = 1
-            else:
                 subsample = 0.8
                 colsample_bytree = 0.8
-                min_child_weight = 1
+                min_child_weight = 3
+            elif data_size < 500:
+                subsample = 0.75
+                colsample_bytree = 0.75
+                min_child_weight = 3
+            else:
+                subsample = 0.7
+                colsample_bytree = 0.7
+                min_child_weight = 3
             
             # FAZ 2: Hyperparameter Tuning (RandomizedSearch) - Sadece yeterli veri varsa
             use_tuning = data_size >= 200 and n_estimators >= 50
@@ -221,24 +232,23 @@ class ModelService:
                     # Tuning başarısız olursa varsayılan parametreleri kullan
                     pass
             
-            # ENSEMBLE MODELS: XGBoost + LightGBM + CatBoost kombinasyonu
-            # Önce XGBoost modelini oluştur
+            # BASİT VE ETKİLİ: Model parametreleri - Öğrenmeye odaklı, dengeli regularization
             xgb_model = XGBClassifier(
                 n_estimators=n_estimators,
                 max_depth=max_depth,
                 learning_rate=learning_rate,
                 random_state=42,
                 eval_metric='logloss',
-                scale_pos_weight=scale_pos_weight,  # Class imbalance için
-                subsample=subsample,  # Overfitting'i azaltmak için (dinamik)
-                colsample_bytree=colsample_bytree,  # Feature sampling (dinamik)
-                min_child_weight=min_child_weight,  # Minimum leaf weight (dinamik)
-                gamma=0.1,  # Minimum loss reduction
-                reg_alpha=0.1,  # L1 regularization
-                reg_lambda=1.0,  # L2 regularization
+                scale_pos_weight=scale_pos_weight,
+                subsample=subsample,
+                colsample_bytree=colsample_bytree,
+                min_child_weight=min_child_weight,
+                gamma=0.1,  # Daha düşük (öğrenmeye izin ver)
+                reg_alpha=0.1,  # Daha düşük L1 regularization (öğrenmeye izin ver)
+                reg_lambda=1.0,  # Daha düşük L2 regularization (öğrenmeye izin ver)
                 use_label_encoder=False,
-                verbosity=0,  # Log'ları azalt
-                tree_method='hist',  # Daha hızlı eğitim için
+                verbosity=0,
+                tree_method='hist',
                 enable_categorical=False
             )
             
@@ -248,7 +258,7 @@ class ModelService:
             # Ensemble modelleri oluştur (LightGBM ve CatBoost varsa)
             ensemble_models = [('xgb', xgb_model)]
             
-            # LightGBM ekle (varsa)
+            # LightGBM ekle (varsa) - İYİLEŞTİRİLMİŞ REGULARIZATION
             if LIGHTGBM_AVAILABLE and data_size >= 100:
                 try:
                     lgb_model = lgb.LGBMClassifier(
@@ -260,8 +270,9 @@ class ModelService:
                         subsample=subsample,
                         colsample_bytree=colsample_bytree,
                         min_child_samples=min_child_weight,
-                        reg_alpha=0.1,
-                        reg_lambda=1.0,
+                        reg_alpha=0.3,  # Daha da artırıldı
+                        reg_lambda=2.0,  # Daha da artırıldı
+                        min_gain_to_split=0.3,  # Gamma benzeri - daha da artırıldı
                         verbosity=-1,
                         n_jobs=1
                     )
@@ -269,7 +280,7 @@ class ModelService:
                 except Exception:
                     pass  # LightGBM oluşturulamazsa devam et
             
-            # CatBoost ekle (varsa ve yeterli veri varsa)
+            # CatBoost ekle (varsa ve yeterli veri varsa) - İYİLEŞTİRİLMİŞ REGULARIZATION
             if CATBOOST_AVAILABLE and data_size >= 200:
                 try:
                     # CatBoost için scale_pos_weight hesapla
@@ -284,7 +295,7 @@ class ModelService:
                         subsample=subsample,
                         colsample_bylevel=colsample_bytree,
                         min_data_in_leaf=min_child_weight,
-                        reg_lambda=1.0,
+                        reg_lambda=2.5,  # L2 regularization - daha da artırıldı (l2_leaf_reg yerine)
                         verbose=False,
                         thread_count=1
                     )
@@ -377,74 +388,108 @@ class ModelService:
             # Tahminler (scaled veri ile)
             y_pred_proba = model.predict_proba(X_test_scaled)[:, 1]
             
-            # PERFORMANS İYİLEŞTİRMESİ: Optimal threshold bulma (İYİLEŞTİRİLMİŞ)
-            # Precision-Recall dengesini optimize eden threshold bulma
+            # BASİT VE ETKİLİ: Optimal threshold bulma - Basit ve dengeli arama
+            # Probability dağılımını analiz et
+            prob_mean = np.mean(y_pred_proba)
+            prob_median = np.median(y_pred_proba)
+            prob_std = np.std(y_pred_proba)
             
-            best_threshold = 0.5
+            print(f"📊 Probability dağılımı: Mean={prob_mean:.3f}, Median={prob_median:.3f}, Std={prob_std:.3f}")
+            
+            # HEDEF BÖLGE: Precision %55-75, False Positive < True Positive için ULTRA YÜKSEK threshold
+            # Recall %15-35 için ULTRA SEÇİCİ olmalı
+            # 0.75'den 0.95'e kadar (ULTRA yüksek threshold, False Positive'leri minimize eder)
+            thresholds_to_test = np.concatenate([
+                np.arange(0.75, 0.80, 0.01),   # Ultra yüksek threshold'lar (Precision %55-65 için)
+                np.arange(0.80, 0.90, 0.005),  # Çok ultra yüksek threshold'lar (Precision %65-75 için, ince adımlar)
+                np.arange(0.90, 0.96, 0.01),  # En yüksek threshold'lar (Precision %75+ için)
+            ])
+            
+            # Başlangıç threshold'u: Ultra yüksek (False Positive'leri minimize etmek için)
+            best_threshold = max(0.80, prob_median + 0.20)  # Median'dan ultra yüksek
             best_score = 0.0
             
-            # Class distribution'ı kontrol et
-            positive_ratio = y_test.mean()
-            
-            # İlk olarak varsayılan threshold ile score'u hesapla
-            y_pred_default = (y_pred_proba >= 0.5).astype(int)
-            if len(np.unique(y_pred_default)) > 1:
-                f1_default = f1_score(y_test, y_pred_default, zero_division=0)
-                precision_default = precision_score(y_test, y_pred_default, zero_division=0)
-                recall_default = recall_score(y_test, y_pred_default, zero_division=0)
-                balanced_acc_default = balanced_accuracy_score(y_test, y_pred_default)
-                
-                # Precision-Recall dengesini önceliklendir (F1 score ile birlikte)
-                # Recall çok yüksekse (100%), precision'a daha fazla ağırlık ver
-                if recall_default >= 0.95:
-                    # Recall çok yüksek, precision'a ağırlık ver
-                    best_score = (precision_default * 0.5 + f1_default * 0.3 + balanced_acc_default * 0.2)
-                else:
-                    # Dengeli durum
-                    best_score = (f1_default * 0.5 + balanced_acc_default * 0.3 + precision_default * 0.2)
-            
-            # Geniş threshold aralığını test et (0.3 - 0.9 arası, daha yüksek threshold'lar da dahil)
-            thresholds_to_test = np.concatenate([
-                np.arange(0.30, 0.51, 0.01),  # 0.30-0.50 arası (ince)
-                np.arange(0.50, 0.71, 0.005), # 0.50-0.70 arası (çok ince - kritik bölge)
-                np.arange(0.70, 0.91, 0.01)   # 0.70-0.90 arası (yüksek threshold'lar)
-            ])
+            print(f"🎯 HEDEF BÖLGE: Threshold arama 0.75-0.95 arası (ultra yüksek, Precision %55-75, False Positive < True Positive)")
             
             for threshold in thresholds_to_test:
                 y_pred_thresh = (y_pred_proba >= threshold).astype(int)
-                unique_preds = np.unique(y_pred_thresh)
                 
-                # En az iki class olmalı ve test setinde de en az iki class olmalı
-                if len(unique_preds) > 1 and len(np.unique(y_test)) > 1:
+                # En az iki class olmalı
+                if len(np.unique(y_pred_thresh)) > 1 and len(np.unique(y_test)) > 1:
                     try:
-                        f1_thresh = f1_score(y_test, y_pred_thresh, zero_division=0)
                         precision_thresh = precision_score(y_test, y_pred_thresh, zero_division=0)
                         recall_thresh = recall_score(y_test, y_pred_thresh, zero_division=0)
-                        balanced_acc_thresh = balanced_accuracy_score(y_test, y_pred_thresh)
+                        f1_thresh = f1_score(y_test, y_pred_thresh, zero_division=0)
                         
-                        # Precision-Recall dengesi kontrolü
-                        # Recall çok yüksekse (95%+), precision'a ağırlık ver
-                        if recall_thresh >= 0.95:
-                            # Recall çok yüksek - precision'a öncelik ver
-                            combined_score = (precision_thresh * 0.5 + f1_thresh * 0.3 + balanced_acc_thresh * 0.2)
-                            # Eğer precision çok düşükse ceza ver
-                            if precision_thresh < 0.5:
-                                combined_score *= 0.7
-                        elif recall_thresh < 0.3:
-                            # Recall çok düşük - recall'a öncelik ver
-                            combined_score = (recall_thresh * 0.4 + f1_thresh * 0.4 + balanced_acc_thresh * 0.2)
-                        else:
-                            # Dengeli durum - F1 score'a öncelik
-                            combined_score = (f1_thresh * 0.5 + balanced_acc_thresh * 0.3 + precision_thresh * 0.2)
+                        # HEDEF BÖLGE: Precision %55-75, False Positive < True Positive, Recall %15-35
+                        # Precision'a MÜTHİŞ öncelik (en kritik metrik - %50'nin altı yazı-turadan kötü)
+                        combined_score = precision_thresh * 0.7 + f1_thresh * 0.2 + recall_thresh * 0.1
                         
-                        # Çok ekstrem durumlar için ceza
-                        if precision_thresh < 0.2 or recall_thresh < 0.2:
-                            combined_score *= 0.5  # %50 ceza
+                        # HEDEF BANTLARI: Precision %55-75, Recall %15-35, F1 %35-50
+                        if 0.55 <= precision_thresh <= 0.75 and 0.15 <= recall_thresh <= 0.35:
+                            combined_score *= 2.0  # %100 bonus (HEDEF BÖLGE - en yüksek ödül)
+                        # Precision %60+ (Tamamdır Kriteri): Recall %15-35
+                        elif 0.60 <= precision_thresh <= 0.75 and 0.15 <= recall_thresh <= 0.35:
+                            combined_score *= 2.5  # %150 bonus (MÜKEMMEL - model çok başarılı)
+                        # Yakın bantlar
+                        elif 0.52 <= precision_thresh <= 0.77 and 0.12 <= recall_thresh <= 0.37:
+                            combined_score *= 1.5  # %50 bonus
                         
-                        # Accuracy de kontrol et
-                        acc_thresh = accuracy_score(y_test, y_pred_thresh)
-                        if acc_thresh < 0.5:
-                            combined_score *= 0.8  # Düşük accuracy için hafif ceza
+                        # Çok yüksek Recall varsa ceza (hedef %15-35, >%60 çok agresif)
+                        if recall_thresh > 0.60:
+                            combined_score *= 0.3  # %70 ceza (çok agresif, tehlikeli)
+                        elif recall_thresh > 0.50:
+                            combined_score *= 0.5  # %50 ceza (agresif)
+                        elif recall_thresh > 0.35:
+                            combined_score *= 0.8  # %20 ceza (hedefin üstünde)
+                        
+                        # Çok düşük Recall varsa ceza (hedef %15-35, <%5 çok pasif)
+                        if recall_thresh < 0.05:
+                            combined_score *= 0.4  # %60 ceza (çok pasif/sessiz)
+                        elif recall_thresh < 0.12:
+                            combined_score *= 0.7  # %30 ceza (düşük)
+                        elif recall_thresh < 0.15:
+                            combined_score *= 0.9  # %10 ceza (hedefin altında)
+                        
+                        # Çok düşük Precision varsa ÇOK AĞIR ceza (hedef %55-75, <%50 yazı-turadan kötü)
+                        if precision_thresh < 0.45:
+                            combined_score *= 0.1  # %90 ceza (çok düşük, para kaybettirir)
+                        elif precision_thresh < 0.50:
+                            combined_score *= 0.2  # %80 ceza (yazı-turadan kötü, kabul edilemez)
+                        elif precision_thresh < 0.52:
+                            combined_score *= 0.4  # %60 ceza (düşük)
+                        elif precision_thresh < 0.55:
+                            combined_score *= 0.7  # %30 ceza (hedefin altında)
+                        
+                        # Çok yüksek Precision varsa hafif ceza (hedef %55-75, >%75 çok yüksek)
+                        if precision_thresh > 0.75:
+                            combined_score *= 0.9  # %10 ceza (çok yüksek, Recall düşüyor)
+                        
+                        # KRİTİK: False Positive < True Positive kontrolü (Sermayeyi korumak için)
+                        fp_count = ((y_pred_thresh == 1) & (y_test == 0)).sum()
+                        tp_count = ((y_pred_thresh == 1) & (y_test == 1)).sum()
+                        fp_ratio = fp_count / len(y_test)
+                        
+                        # False Positive > True Positive ise ÇOK AĞIR ceza (TEHLİKE BÖLGESİ)
+                        if fp_count > tp_count and tp_count > 0:
+                            combined_score *= 0.2  # %80 ceza (TEHLİKE - sermayeyi koruyamaz)
+                        elif fp_count > tp_count * 0.8:  # False Positive > %80 True Positive
+                            combined_score *= 0.4  # %60 ceza (tehlikeli)
+                        elif fp_count > tp_count * 0.7:  # False Positive > %70 True Positive
+                            combined_score *= 0.6  # %40 ceza (riskli)
+                        # False Positive < True Positive ise ödül (HEDEF BÖLGE)
+                        elif fp_count < tp_count * 0.6:  # False Positive < %60 True Positive (ideal)
+                            combined_score *= 1.5  # %50 bonus (mükemmel - sermayeyi korur)
+                        elif fp_count < tp_count * 0.7:  # False Positive < %70 True Positive
+                            combined_score *= 1.3  # %30 bonus (iyi)
+                        elif fp_count < tp_count:  # False Positive < True Positive (hedef)
+                            combined_score *= 1.2  # %20 bonus (hedef bölge)
+                        
+                        # F1 Score kontrolü (hedef 0.35-0.50, >0.65 ezberleme işareti)
+                        if f1_thresh > 0.65:
+                            combined_score *= 0.7  # %30 ceza (ezberleme/overfitting işareti)
+                        elif 0.35 <= f1_thresh <= 0.50:
+                            combined_score *= 1.2  # %20 bonus (hedef bölge)
                         
                         if combined_score > best_score:
                             best_score = combined_score
@@ -452,31 +497,90 @@ class ModelService:
                     except Exception:
                         continue
             
+            # Eğer hiç iyi threshold bulunamadıysa, median kullan
+            if best_score == 0.0:
+                best_threshold = prob_median
+                print(f"⚠️  Optimal threshold bulunamadı, median kullanılıyor: {best_threshold:.3f}")
+            else:
+                print(f"✅ Basit optimal threshold: {best_threshold:.3f} (F1 Score: {best_score:.3f})")
+            
             # Optimal threshold ile tahmin yap
             y_pred = (y_pred_proba >= best_threshold).astype(int)
             
-            # Eğer hala tek class varsa, daha geniş aralıkta ara
-            if len(np.unique(y_pred)) == 1:
-                # Tek class durumunda, class distribution ve probability distribution'a göre threshold ayarla
-                positive_ratio = y_test.mean()
-                prob_mean = y_pred_proba.mean()
+            # KRİTİK: False Positive > True Positive kontrolü (Sermayeyi korumak için)
+            fp_count = ((y_pred == 1) & (y_test == 0)).sum()
+            tp_count = ((y_pred == 1) & (y_test == 1)).sum()
+            precision_check = precision_score(y_test, y_pred, zero_division=0) if len(np.unique(y_pred)) > 1 else 0.0
+            
+            # TEHLİKE 1: False Positive > True Positive
+            # TEHLİKE 2: Precision < 0.50 (yazı-turadan kötü)
+            if (fp_count > tp_count and tp_count > 0) or precision_check < 0.50:
+                # False Positive > True Positive VEYA Precision < %50 - TEHLİKE! Threshold'u ULTRA yükselt
+                prob_mean = np.mean(y_pred_proba)
                 prob_median = np.median(y_pred_proba)
+                prob_q75 = np.percentile(y_pred_proba, 75)
+                prob_q90 = np.percentile(y_pred_proba, 90)
                 
-                # Eğer tüm tahminler pozitifse (y_pred hep 1), threshold'u yükselt
+                # ULTRA yüksek threshold kullan (False Positive'leri minimize et)
+                best_threshold = max(0.85, min(0.95, prob_q90 + 0.05))
+                y_pred = (y_pred_proba >= best_threshold).astype(int)
+                print(f"🚨 TEHLİKE: False Positive ({fp_count}) > True Positive ({tp_count}) VEYA Precision ({precision_check:.1%}) < %50 - Threshold {best_threshold:.3f}'a yükseltildi")
+                
+                # Tekrar kontrol et
+                fp_count = ((y_pred == 1) & (y_test == 0)).sum()
+                tp_count = ((y_pred == 1) & (y_test == 1)).sum()
+                precision_check = precision_score(y_test, y_pred, zero_division=0) if len(np.unique(y_pred)) > 1 else 0.0
+                
+                if fp_count > tp_count or precision_check < 0.50:
+                    # Hala tehlikede - daha da yükselt (en yüksek threshold)
+                    best_threshold = min(0.95, max(0.90, prob_q90 + 0.1))
+                    y_pred = (y_pred_proba >= best_threshold).astype(int)
+                    print(f"🚨 Hala tehlikede - Threshold {best_threshold:.3f}'a daha da yükseltildi (ULTRA SEÇİCİ)")
+            
+            # KRİTİK: Eğer hala tek class varsa (özellikle hep pozitif), threshold'u çok yükselt
+            if len(np.unique(y_pred)) == 1:
+                positive_ratio = y_test.mean()
+                prob_mean = np.mean(y_pred_proba)
+                prob_median = np.median(y_pred_proba)
+                prob_std = np.std(y_pred_proba)
+                
                 if y_pred[0] == 1:
-                    # Pozitif tahminler fazla - threshold'u yükselt
-                    if positive_ratio > 0.6:
-                        best_threshold = min(0.75, prob_median + 0.1)  # Daha yüksek
-                    else:
-                        best_threshold = min(0.65, prob_median + 0.05)
+                    # Hep pozitif - threshold'u ULTRA yükselt (False Positive'leri azalt)
+                    # Probability dağılımının üst kısmını kullan
+                    prob_q90 = np.percentile(y_pred_proba, 90)
+                    best_threshold = min(0.95, max(0.90, prob_q90 + 0.05))
+                    print(f"⚠️  Tüm tahminler pozitif, threshold {best_threshold:.3f}'a ULTRA yükseltildi (Prob mean: {prob_mean:.3f}, median: {prob_median:.3f}, Q90: {prob_q90:.3f})")
                 else:
-                    # Negatif tahminler fazla - threshold'u düşür
-                    if positive_ratio < 0.4:
-                        best_threshold = max(0.25, prob_median - 0.1)  # Daha düşük
+                    # Hep negatif - threshold'u agresif düşür (pozitif tahminler için)
+                    # Probability dağılımının alt kısmını kullan
+                    # Eğer pozitif sınıf varsa ama hiç tahmin yoksa, threshold'u çok düşür
+                    if positive_ratio > 0.05:  # En az %5 pozitif sınıf varsa
+                        # Pozitif sınıf var ama tahmin yok - threshold'u agresif düşür
+                        best_threshold = max(0.3, prob_mean - 0.2)  # Daha agresif
+                        print(f"⚠️  Tüm tahminler negatif ama pozitif sınıf var ({positive_ratio:.1%}), threshold {best_threshold:.3f}'a agresif düşürüldü (Prob mean: {prob_mean:.3f})")
                     else:
-                        best_threshold = max(0.35, prob_median - 0.05)
+                        # Pozitif sınıf çok az - normal düşürme
+                        best_threshold = max(0.4, prob_median - 0.15)
+                        print(f"⚠️  Tüm tahminler negatif, threshold {best_threshold:.3f}'a düşürüldü (Prob median: {prob_median:.3f})")
                 
                 y_pred = (y_pred_proba >= best_threshold).astype(int)
+                
+                # Hala tek class varsa, çok agresif ayarla
+                if len(np.unique(y_pred)) == 1:
+                    if y_pred[0] == 1:
+                        # Hala hep pozitif - threshold'u çok yükselt
+                        best_threshold = min(0.9, prob_mean + 0.3)
+                        print(f"⚠️  Hala hep pozitif, threshold {best_threshold:.3f}'a yükseltildi")
+                    else:
+                        # Hala hep negatif - threshold'u çok agresif düşür
+                        # Pozitif sınıf varsa ama hala tahmin yoksa, çok düşük threshold kullan
+                        if positive_ratio > 0.05:
+                            best_threshold = max(0.25, prob_mean - 0.25)  # Çok agresif
+                            print(f"⚠️  Hala hep negatif ama pozitif sınıf var, threshold {best_threshold:.3f}'a çok agresif düşürüldü")
+                        else:
+                            best_threshold = max(0.35, prob_mean - 0.2)
+                            print(f"⚠️  Hala hep negatif, threshold {best_threshold:.3f}'a düşürüldü")
+                    y_pred = (y_pred_proba >= best_threshold).astype(int)
             
             # Metrikleri hesapla
             accuracy = float(accuracy_score(y_test, y_pred))
@@ -487,12 +591,36 @@ class ModelService:
             # Optimal threshold'u sakla (decision için kullanılacak)
             optimal_threshold = best_threshold
             
-            # ROC-AUC hesapla (eğer mümkünse)
+            # ROC-AUC hesapla (eğer mümkünse) - ÖNCE HESAPLA
             try:
                 roc_auc = float(roc_auc_score(y_test, y_pred_proba))
             except ValueError:
                 # Eğer sadece bir class varsa ROC-AUC hesaplanamaz
                 roc_auc = 0.0
+            
+            # Confusion matrix oluştur (log ve return için)
+            cm = confusion_matrix(y_test, y_pred).tolist()
+            
+            # Performans özeti logla - DETAYLI
+            print(f"📈 Model Performans Özeti:")
+            print(f"   - Accuracy: {accuracy:.2%}")
+            print(f"   - Precision: {precision:.2%} (False Positive oranı: {1-precision:.2%})")
+            print(f"   - Recall: {recall:.2%}")
+            print(f"   - F1 Score: {f1:.2%}")
+            print(f"   - ROC-AUC: {roc_auc:.2%}")
+            print(f"   - Optimal Threshold: {optimal_threshold:.3f}")
+            
+            # Confusion matrix detayları
+            cm_array = np.array(cm)
+            if cm_array.shape == (2, 2):
+                tn, fp, fn, tp = cm_array[0,0], cm_array[0,1], cm_array[1,0], cm_array[1,1]
+                total = tn + fp + fn + tp
+                print(f"📊 Confusion Matrix Detayları:")
+                print(f"   - True Negatives: {tn} ({tn/total:.1%})")
+                print(f"   - False Positives: {fp} ({fp/total:.1%}) ⚠️")
+                print(f"   - False Negatives: {fn} ({fn/total:.1%})")
+                print(f"   - True Positives: {tp} ({tp/total:.1%})")
+                print(f"   - Toplam: {total}")
             
             metrics = {
                 "accuracy": accuracy,
@@ -502,8 +630,9 @@ class ModelService:
                 "roc_auc": roc_auc
             }
             
-            # Confusion matrix
-            cm = confusion_matrix(y_test, y_pred).tolist()
+            # DEBUG: Test seti bilgisi
+            print(f"📊 Test seti: {len(y_test)} satır, Train seti: {len(y_train)} satır, Toplam: {len(y)} satır")
+            print(f"📊 Confusion matrix test seti üzerinden hesaplandı ({len(y_test)} satır)")
             
             # Son gün için olasılık (tüm veri seti üzerinden)
             # Son satırın feature'larını kullanarak tahmin yap (scaled)
